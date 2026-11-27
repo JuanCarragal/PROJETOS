@@ -74,42 +74,188 @@ def _criar_scraper():
         browser={"browser": "chrome", "platform": "windows", "desktop": True}
     )
 
+def _extrair_ofertas_html(html):
+    ofertas = []
+    sopa = BeautifulSoup(html, "html.parser")
+    itens = sopa.find_all("div", class_="promocao-produtos-item")
+    for item in itens:
+        # Nome da variante
+        nome_elem = item.find("div", class_="promocao-item-nome")
+        nome = nome_elem.get_text(strip=True) if nome_elem else "?"
+
+        # Loja via atributo onclick do gtag
+        loja = "?"
+        for tag in item.find_all(attrs={"onclick": True}):
+            m = re.search(r"'advertiser'\s*:\s*'([^']+)'", tag["onclick"])
+            if m:
+                loja = m.group(1)
+                break
+
+        # Preço em BRL
+        preco_brl_elem = item.find("div", class_="promocao-item-preco-text")
+        preco_brl = preco_brl_elem.get_text(strip=True).replace("R$", "").replace("\xa0", " ").strip() if preco_brl_elem else "N/D"
+
+        # Preço em USD (nem sempre disponível na página de produto)
+        preco_elem = item.find("div", class_="price-model")
+        preco_usd = ""
+        if preco_elem and preco_elem.find("span"):
+            preco_usd = preco_elem.find("span").get_text(strip=True).replace("US$", "").replace("U$", "").replace("\xa0", " ").strip()
+
+        ofertas.append({"loja": loja, "nome": nome, "preco_usd": preco_usd, "preco_brl": preco_brl})
+    return ofertas
+
 def _extrair_ofertas_produto(scraper, url_modelo):
     """Acessa a página de um modelo e retorna lista de (loja, nome_variante, preco_brl)."""
-    ofertas = []
     try:
         resp = scraper.get(url_modelo, timeout=15)
         if resp.status_code != 200:
-            return ofertas
-        sopa = BeautifulSoup(resp.text, "html.parser")
-        itens = sopa.find_all("div", class_="promocao-produtos-item")
-        for item in itens:
-            # Nome da variante
-            nome_elem = item.find("div", class_="promocao-item-nome")
-            nome = nome_elem.get_text(strip=True) if nome_elem else "?"
-
-            # Loja via atributo onclick do gtag
-            loja = "?"
-            for tag in item.find_all(attrs={"onclick": True}):
-                m = re.search(r"'advertiser'\s*:\s*'([^']+)'", tag["onclick"])
-                if m:
-                    loja = m.group(1)
-                    break
-
-            # Preço em BRL
-            preco_brl_elem = item.find("div", class_="promocao-item-preco-text")
-            preco_brl = preco_brl_elem.get_text(strip=True).replace("R$", "").replace("\xa0", " ").strip() if preco_brl_elem else "N/D"
-
-            # Preço em USD (nem sempre disponível na página de produto)
-            preco_elem = item.find("div", class_="price-model")
-            preco_usd = ""
-            if preco_elem and preco_elem.find("span"):
-                preco_usd = preco_elem.find("span").get_text(strip=True).replace("US$", "").replace("U$", "").replace("\xa0", " ").strip()
-
-            ofertas.append({"loja": loja, "nome": nome, "preco_usd": preco_usd, "preco_brl": preco_brl})
+            return []
+        return _extrair_ofertas_html(resp.text)
     except Exception:
-        pass
-    return ofertas
+        return []
+
+def _coletar_links_modelos(html):
+    sopa = BeautifulSoup(html, "html.parser")
+    links_modelos = {}
+    for item in sopa.find_all("div", class_="promocao-produtos-item"):
+        nome_elem = item.find("div", class_="promocao-item-nome")
+        link_tag = nome_elem.find("a") if nome_elem else None
+        if link_tag and link_tag.get("href"):
+            nome_modelo = nome_elem.get_text(strip=True)
+            href = link_tag["href"]
+            if href not in links_modelos:
+                links_modelos[href] = nome_modelo
+    return links_modelos
+
+def _montar_registros(data_atual, nome_modelo, ofertas):
+    return [
+        {
+            "Data": data_atual,
+            "Modelo": nome_modelo,
+            "Loja": o["loja"],
+            "Variante": o["nome"],
+            "Preco_USD": o["preco_usd"],
+            "Preco_BRL": o["preco_brl"],
+        }
+        for o in ofertas
+    ]
+
+def _obter_ca_bundle_ascii():
+    """Garante caminho ASCII para CA bundle (evita erro 77 do libcurl em paths com acentos no Windows)."""
+    try:
+        import certifi
+        import shutil
+        import tempfile
+        origem = certifi.where()
+        if origem.isascii():
+            return origem
+        destino = os.path.join(tempfile.gettempdir(), "gamma_cacert.pem")
+        if not os.path.exists(destino) or os.path.getsize(destino) != os.path.getsize(origem):
+            shutil.copy2(origem, destino)
+        return destino
+    except Exception:
+        return True
+
+def _raspar_com_curl_cffi(url_busca):
+    """Fallback leve usando TLS fingerprint de navegador via curl_cffi."""
+    try:
+        from curl_cffi import requests as cffi_requests
+    except ImportError:
+        return None
+
+    print("[*] Tentando fallback com curl_cffi (impersonate chrome)...")
+    ca_bundle = _obter_ca_bundle_ascii()
+    sessao = cffi_requests.Session(impersonate="chrome", verify=ca_bundle)
+    try:
+        resp = sessao.get(url_busca, timeout=20)
+    except Exception as e:
+        print(f"[!] Fallback curl_cffi falhou na busca: {e}")
+        return None
+
+    if resp.status_code != 200:
+        print(f"[!] Fallback curl_cffi retornou status {resp.status_code}.")
+        return None
+
+    links_modelos = _coletar_links_modelos(resp.text)
+    if not links_modelos:
+        print("[!] Fallback curl_cffi não encontrou modelos na busca.")
+        return None
+
+    print(f"[+] curl_cffi: {len(links_modelos)} modelos encontrados. Buscando ofertas...")
+    produtos = []
+    data_atual = datetime.now().strftime("%Y-%m-%d %H:%M")
+    for href, nome_modelo in links_modelos.items():
+        url_modelo = f"https://www.comprasparaguai.com.br{href}" if href.startswith("/") else href
+        print(f"   -> {nome_modelo[:50]}")
+        try:
+            r_mod = sessao.get(url_modelo, timeout=20)
+            if r_mod.status_code == 200:
+                produtos.extend(_montar_registros(data_atual, nome_modelo, _extrair_ofertas_html(r_mod.text)))
+        except Exception:
+            pass
+    return produtos
+
+def _raspar_com_playwright(url_busca):
+    """Fallback com navegador Chromium via Playwright para contornar desafios JS/Cloudflare."""
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        return None
+
+    print("[*] Tentando fallback com Playwright (Chromium headless)...")
+    produtos = []
+    data_atual = datetime.now().strftime("%Y-%m-%d %H:%M")
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(
+                headless=True,
+                args=["--disable-blink-features=AutomationControlled", "--no-sandbox"],
+            )
+            context = browser.new_context(
+                locale="pt-BR",
+                viewport={"width": 1366, "height": 768},
+                user_agent=(
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) "
+                    "Chrome/131.0.0.0 Safari/537.36"
+                ),
+            )
+            page = context.new_page()
+            page.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined})")
+            resp = page.goto(url_busca, wait_until="domcontentloaded", timeout=30000)
+            try:
+                page.wait_for_selector("div.promocao-produtos-item", timeout=15000)
+            except Exception:
+                pass
+            status = resp.status if resp else "desconhecido"
+            links_modelos = _coletar_links_modelos(page.content())
+            if not links_modelos:
+                print(f"[!] Fallback Playwright sem modelos (status={status}, titulo={page.title()!r}).")
+                browser.close()
+                return []
+
+            print(f"[+] Playwright: {len(links_modelos)} modelos encontrados. Buscando ofertas...")
+            for href, nome_modelo in links_modelos.items():
+                url_modelo = f"https://www.comprasparaguai.com.br{href}" if href.startswith("/") else href
+                print(f"   -> {nome_modelo[:50]}")
+                try:
+                    page.goto(url_modelo, wait_until="domcontentloaded", timeout=25000)
+                    page.wait_for_selector("div.promocao-produtos-item", timeout=8000)
+                    produtos.extend(_montar_registros(data_atual, nome_modelo, _extrair_ofertas_html(page.content())))
+                except Exception:
+                    pass
+            browser.close()
+    except Exception as e:
+        print(f"[!] Fallback Playwright falhou: {e}")
+        return None
+    return produtos
+
+def _executar_fallbacks(url_busca):
+    for fallback in (_raspar_com_curl_cffi, _raspar_com_playwright):
+        resultado = fallback(url_busca)
+        if resultado:
+            return resultado
+    return []
 
 def raspar_precos_paraguai(termo_busca="iphone 17 pro max"):
     url_busca = f"https://www.comprasparaguai.com.br/busca/?q={termo_busca.replace(' ', '+')}"
@@ -120,23 +266,16 @@ def raspar_precos_paraguai(termo_busca="iphone 17 pro max"):
     try:
         resposta = scraper.get(url_busca, timeout=15)
         if resposta.status_code != 200:
-            print(f"[X] O site recusou a conexão (Status: {resposta.status_code})")
-            return []
+            cf_ray = resposta.headers.get("cf-ray", "N/A")
+            print(f"[X] O site recusou a conexão via cloudscraper (Status: {resposta.status_code}, CF-RAY: {cf_ray})")
+            return _executar_fallbacks(url_busca)
+
+        links_modelos = _coletar_links_modelos(resposta.text)
+        if not links_modelos:
+            print("[!] Resposta 200 sem modelos no HTML via cloudscraper.")
+            return _executar_fallbacks(url_busca)
 
         print(f"[+] Conexão liberada! Coletando modelos...")
-        sopa = BeautifulSoup(resposta.text, "html.parser")
-
-        # Coleta links únicos de modelos da página de busca
-        links_modelos = {}
-        for item in sopa.find_all("div", class_="promocao-produtos-item"):
-            nome_elem = item.find("div", class_="promocao-item-nome")
-            link_tag = nome_elem.find("a") if nome_elem else None
-            if link_tag and link_tag.get("href"):
-                nome_modelo = nome_elem.get_text(strip=True)
-                href = link_tag["href"]
-                if href not in links_modelos:
-                    links_modelos[href] = nome_modelo
-
         print(f"[+] {len(links_modelos)} modelos encontrados. Buscando ofertas por loja...")
 
         produtos = []
@@ -145,21 +284,15 @@ def raspar_precos_paraguai(termo_busca="iphone 17 pro max"):
         for href, nome_modelo in links_modelos.items():
             url_modelo = f"https://www.comprasparaguai.com.br{href}" if href.startswith("/") else href
             print(f"   -> {nome_modelo[:50]}")
-            ofertas = _extrair_ofertas_produto(scraper, url_modelo)
-            for o in ofertas:
-                produtos.append({
-                    "Data": data_atual,
-                    "Modelo": nome_modelo,
-                    "Loja": o["loja"],
-                    "Variante": o["nome"],
-                    "Preco_USD": o["preco_usd"],
-                    "Preco_BRL": o["preco_brl"],
-                })
+            produtos.extend(_montar_registros(data_atual, nome_modelo, _extrair_ofertas_produto(scraper, url_modelo)))
 
         return produtos
 
     except Exception as e:
-        print(f"[X] Erro crítico no scraping: {e}")
+        print(f"[X] Erro crítico no scraping via cloudscraper: {e}")
+        resultado = _executar_fallbacks(url_busca)
+        if resultado:
+            return resultado
         raise RuntimeError(f"Erro crítico no scraping: {e}") from e
 
 def salvar_relatorio_excel(df, caminho_xlsx, cotacao_dolar=None):
@@ -410,20 +543,32 @@ def obter_caminho_desktop():
         desktop = os.getcwd()
     return desktop
 
-def salvar_historico_cumulativo(df_novo, caminho_csv):
+def salvar_historico_cumulativo(df_novo, caminho_csv, caminhos_extras=None):
     """Garante que o histórico não seja sobrescrito, acumulando os dias de coleta."""
-    if os.path.exists(caminho_csv):
+    quadros = []
+    caminhos_leitura = [caminho_csv] + list(caminhos_extras or [])
+    vistos = set()
+    for caminho in caminhos_leitura:
+        if not caminho:
+            continue
+        caminho_abs = os.path.abspath(caminho)
+        if caminho_abs in vistos or not os.path.exists(caminho_abs):
+            continue
+        vistos.add(caminho_abs)
         try:
-            df_existente = pd.read_csv(caminho_csv)
-            df_combinado = pd.concat([df_existente, df_novo], ignore_index=True)
-            # Remove duplicatas exatas se houver
-            df_combinado.drop_duplicates(subset=["Data", "Modelo", "Loja", "Variante", "Preco_BRL"], inplace=True)
-            df_combinado.to_csv(caminho_csv, index=False, encoding="utf-8-sig")
-            print(f"[+] Histórico consolidado salvo ({len(df_combinado)} registros no total): {caminho_csv}")
-            return df_combinado
+            quadros.append(pd.read_csv(caminho_abs))
         except Exception as e:
-            print(f"[!] Erro ao mesclar com histórico existente: {e}. Salvando novo arquivo.")
-    
+            print(f"[!] Erro ao ler histórico existente ({caminho_abs}): {e}")
+
+    quadros.append(df_novo)
+    if len(quadros) > 1:
+        df_combinado = pd.concat(quadros, ignore_index=True)
+        # Remove duplicatas exatas se houver
+        df_combinado.drop_duplicates(subset=["Data", "Modelo", "Loja", "Variante", "Preco_BRL"], inplace=True)
+        df_combinado.to_csv(caminho_csv, index=False, encoding="utf-8-sig")
+        print(f"[+] Histórico consolidado salvo ({len(df_combinado)} registros no total): {caminho_csv}")
+        return df_combinado
+
     df_novo.to_csv(caminho_csv, index=False, encoding="utf-8-sig")
     print(f"[+] Novo arquivo de histórico salvo: {caminho_csv}")
     return df_novo
@@ -461,7 +606,8 @@ if __name__ == "__main__":
         # 1. Salva o histórico acumulado no mesmo local (Desktop e cópia local)
         desktop = obter_caminho_desktop()
         caminho_csv_desktop = os.path.join(desktop, "historico_iphone_paraguai.csv")
-        df_historico = salvar_historico_cumulativo(df_hoje, caminho_csv_desktop)
+        caminho_csv_local = os.path.join(os.path.dirname(__file__), "historico_iphone_paraguai.csv")
+        df_historico = salvar_historico_cumulativo(df_hoje, caminho_csv_desktop, [caminho_csv_local])
         caminho_xlsx_diario = os.path.join(
             desktop,
             f"relatorio_iphone_paraguai_{datetime.now().strftime('%Y-%m-%d')}.xlsx",
@@ -469,11 +615,11 @@ if __name__ == "__main__":
         salvar_relatorio_excel(df_hoje, caminho_xlsx_diario, cotacao_dolar)
 
         # Cópia local no repositório
-        caminho_csv_local = os.path.join(os.path.dirname(__file__), "historico_iphone_paraguai.csv")
-        try:
-            df_historico.to_csv(caminho_csv_local, index=False, encoding="utf-8-sig")
-        except Exception:
-            pass
+        if os.path.abspath(caminho_csv_local) != os.path.abspath(caminho_csv_desktop):
+            try:
+                df_historico.to_csv(caminho_csv_local, index=False, encoding="utf-8-sig")
+            except Exception:
+                pass
 
         # 2. Se for Sexta-feira, executa o Infográfico Semanal
         anexos_extras = []
