@@ -3,11 +3,9 @@ name: Monitoramento de Precos iPhone Paraguai
 on:
   schedule:
     # Executa na madrugada para reduzir a fila do GitHub Actions.
-    - cron: '15 2 * * *'
-      timezone: 'America/Sao_Paulo'
+    - cron: '15 5 * * *' # 02:15 BRT em UTC
     # Segunda tentativa diaria, caso a primeira execucao agendada seja perdida ou atrasada.
-    - cron: '45 2 * * *'
-      timezone: 'America/Sao_Paulo'
+    - cron: '45 5 * * *' # 02:45 BRT em UTC
   workflow_dispatch:
     inputs:
       forcar_sexta:

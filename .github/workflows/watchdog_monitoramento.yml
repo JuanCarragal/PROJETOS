@@ -5,8 +5,7 @@ on:
     workflows: ["Monitoramento de Precos iPhone Paraguai"]
     types: [completed]
   schedule:
-    - cron: '45 4 * * *'
-      timezone: 'America/Sao_Paulo'
+    - cron: '45 7 * * *' # 04:45 BRT em UTC
 
 permissions:
   actions: read
@@ -149,7 +148,11 @@ jobs:
                   resposta = api_github("actions/workflows/monitoramento_iphone.yml/runs?per_page=20")
                   runs = resposta.get("workflow_runs", [])
                   brasilia = timezone(timedelta(hours=-3))
-                  hoje_brasilia = agora_utc.astimezone(brasilia).date()
+                  agora_brasilia = agora_utc.astimezone(brasilia)
+                  hoje_brasilia = agora_brasilia.date()
+                  # Antes das 06:00 BRT, cobrar o dia anterior
+                  if agora_brasilia.hour < 6:
+                      hoje_brasilia -= timedelta(days=1)
                   runs_hoje = [
                       run for run in runs
                       if datetime.fromisoformat(run["created_at"].replace("Z", "+00:00"))
